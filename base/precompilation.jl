@@ -659,7 +659,8 @@ function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
 
     quiet = Base.JLOptions().quiet != 0
     logio = quiet ? IOContext{IO}(devnull) : io
-    logcalls = if _from_loading && !quiet
+    logcalls = if _from_loading
+        quiet ? CoreLogging.Debug :
         isinteractive() ? CoreLogging.Info : CoreLogging.Debug # sync with Base.compilecache
     else
         nothing
