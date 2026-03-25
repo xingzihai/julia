@@ -66,6 +66,18 @@ end
             GC.gc(true)
         end
         @test Base.invokelatest(Foreign.get_nmark)  > 0
+        # Foreign types use dynamic field descriptors and should still be safe
+        # to traverse via summarysize.
+        foreign_path = repr(joinpath(@__DIR__, "Foreign"))
+        summarysize_code = """
+            push!(LOAD_PATH, $foreign_path)
+            using Foreign
+            println(Base.summarysize(Foreign.FObj()))
+        """
+        summarysize_cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $summarysize_code`,
+                                 "BINDIR" => ENV["BINDIR"])
+        summarysize = read(summarysize_cmd, String)
+        @test parse(Int, strip(summarysize)) >= sizeof(Ptr)
         @time Base.invokelatest(Foreign.test, 10)
         GC.gc(true)
         @test Base.invokelatest(Foreign.get_nsweep) > 0
