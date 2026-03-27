@@ -34,7 +34,7 @@ end
 
 function Base.var"@nospecialize"(__context__::MacroContext, exs::SyntaxTree...)
     if length(exs) == 0
-        @ast __context__ __context__.macrocall [K"meta" "nospecialize"::K"Symbol"]
+        @ast __context__ __context__.macrocall [K"meta" "nospecialize"::K"Identifier"]
     elseif length(exs) == 1
         _apply_nospecialize(__context__, only(exs))
     else
@@ -61,8 +61,10 @@ function Base.var"@locals"(__context__::MacroContext)
     @ast __context__ __context__.macrocall [K"locals"]
 end
 
+@static if isdefined(Base, Symbol("@__FUNCTION__"))
 function Base.var"@__FUNCTION__"(__context__::MacroContext)
     @ast __context__ __context__.macrocall [K"thisfunction"]
+end
 end
 
 function Base.var"@isdefined"(__context__::MacroContext, ex)
