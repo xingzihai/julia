@@ -21,6 +21,7 @@ export
     issticky,
     lstat,
     mtime,
+    samepath,
     operm,
     stat,
     uperm
@@ -600,6 +601,42 @@ end
 Check if the paths `path_a` and `path_b` refer to the same existing file or directory.
 """
 samefile(a::AbstractString, b::AbstractString) = samefile(stat(a), stat(b))
+
+"""
+    samepath(path_a, path_b)
+
+Check if two paths would refer to the same file or directory, even if the full path does
+not exist yet. Each path is split into the longest prefix that exists on the filesystem
+and the remaining suffix. The paths are considered equivalent when the existing prefixes
+refer to the same file ([`samefile`](@ref)) and the suffixes are equal after [`normpath`](@ref)
+normalization.
+
+If both paths exist, this is equivalent to `samefile`.
+"""
+function samepath(a::AbstractString, b::AbstractString)
+    a_pre, a_suf = _split_at_existing(a)
+    b_pre, b_suf = _split_at_existing(b)
+    return samefile(a_pre, b_pre) && normpath(a_suf) == normpath(b_suf)
+end
+
+function _split_at_existing(path::AbstractString)
+    p = path
+    while true
+        ispath(p) && break
+        parent = dirname(p)
+        parent == p && break
+        p = parent
+    end
+    np = ncodeunits(p)
+    npath = ncodeunits(path)
+    np == npath && return (path, "")
+    # skip the separator between the existing prefix and the rest
+    rest_start = np + 1
+    if rest_start <= npath && isseparator(codeunit(path, rest_start))
+        rest_start += 1
+    end
+    return (String(p), String(SubString(path, rest_start)))
+end
 
 """
     ismount(path)::Bool

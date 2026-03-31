@@ -448,6 +448,39 @@
     end
 end
 
+@testset "samepath" begin
+    # both paths exist: equivalent to samefile
+    @test samepath(homedir(), homedir())
+    mktempdir() do d
+        f = joinpath(d, "file")
+        touch(f)
+        @test samepath(f, f)
+        @test !samepath(f, d)
+    end
+    # non-existent suffix: same existing prefix, equal suffix
+    mktempdir() do d
+        @test samepath(joinpath(d, "foo"), joinpath(d, "foo"))
+        @test !samepath(joinpath(d, "foo"), joinpath(d, "bar"))
+        @test samepath(joinpath(d, "a", "b"), joinpath(d, "a", "b"))
+        @test !samepath(joinpath(d, "a", "b"), joinpath(d, "a", "c"))
+    end
+    # symlinked prefixes resolve to the same file
+    if !Sys.iswindows()
+        mktempdir() do d
+            real = joinpath(d, "real")
+            mkdir(real)
+            link = joinpath(d, "link")
+            symlink(real, link)
+            @test samepath(joinpath(real, "x"), joinpath(link, "x"))
+            @test !samepath(joinpath(real, "x"), joinpath(link, "y"))
+        end
+    end
+    # normpath normalization of suffixes
+    mktempdir() do d
+        @test samepath(joinpath(d, "a", ".", "b"), joinpath(d, "a", "b"))
+    end
+end
+
 @testset "homedir" begin
     var = Sys.iswindows() ? "USERPROFILE" : "HOME"
     AVG_PATH = Base.Filesystem.AVG_PATH - 1 # null-termination character

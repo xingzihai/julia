@@ -1010,6 +1010,7 @@ export
     readlink,
     rm,
     samefile,
+    samepath,
     stat,
     symlink,
     tempdir,
