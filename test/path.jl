@@ -1,4 +1,5 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
+using Random: randstring
 
 @testset "basic path functions for string type $S" for S in (String, GenericString)
     dir = pwd()
@@ -33,12 +34,32 @@
         @test expanduser(S("")) == ""
         @test expanduser(S("x")) == "x"
         @test expanduser(S("~")) == (Sys.iswindows() ? "~" : homedir())
+        @test expanduser(S("~/foo")) == (Sys.iswindows() ? "~/foo" : joinpath(homedir(), "foo"))
+        if !Sys.iswindows()
+            # ~username expansion: current user should expand to their home
+            me = Sys.username()
+            @test samepath(expanduser(S("~$me")), homedir(me))
+            @test samepath(expanduser(S("~$me/bar")), joinpath(homedir(me), "bar"))
+            # unknown user is left unexpanded
+            nouser = "nouser_" * randstring(12)
+            @test expanduser(S("~$nouser")) == "~$nouser"
+        end
     end
     @testset "contractuser" begin
+        # contractuser is left-inverse of expanduser
         @test contractuser(S(homedir())) == (Sys.iswindows() ? homedir() : "~")
         @test contractuser(S(joinpath(homedir(), "x"))) ==
               (Sys.iswindows() ? joinpath(homedir(), "x") : "~$(sep)x")
         @test contractuser(S("/foo/bar")) == "/foo/bar"
+        if !Sys.iswindows()
+            me = Sys.username()
+            # current user's home contracts to ~username via stat
+            result = contractuser(S(homedir()))
+            @test result == "~" || result == "~$me"
+            # round-trip: expanduser(contractuser(p)) ≈ p for home-relative paths
+            p = joinpath(homedir(), "some", "path")
+            @test samepath(expanduser(contractuser(S(p))), p)
+        end
     end
     @testset "isdirpath" begin
         @test !isdirpath(S("foo"))

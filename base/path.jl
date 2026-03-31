@@ -696,8 +696,6 @@ function homedir(username::AbstractString)
         end
     end
 end
-# on windows, ~ means "temporary file"
-expanduser(path::AbstractString) = path
 contractuser(path::AbstractString) = path
 else
 function homedir(username::AbstractString)
@@ -728,42 +726,105 @@ function homedir(username::AbstractString)
     end
     return nothing
 end
-function expanduser(path::AbstractString)
+function contractuser(path::AbstractString)
+    # Fast path: check current user's home first (avoids filesystem calls)
+    home = homedir()
+    nhome = ncodeunits(home)
+    if path == home
+        return "~"
+    elseif startswith(path, home) && ncodeunits(path) > nhome &&
+            codeunit(path, nhome + 1) == UInt8('/')
+        return "~" * SubString(path, nhome + 1)
+    end
+    # Walk path prefixes from shortest to longest, checking whether the
+    # directory owner's home is a prefix of the full path. If a prefix
+    # doesn't exist, then we can stop. A size-1 cache avoids repeated
+    # getpwuid calls for consecutive prefixes with the same owner.
+    cache_uid = ccall(:getuid, Cuint, ())
+    cache_pw = nothing
+    pos = firstindex(path)
+    n = lastindex(path)
+    while pos <= n
+        # Advance to end of the next path component (next slash, or end of string)
+        next_slash = findnext(isequal('/'), path, nextind(path, pos))
+        prefix_end = next_slash === nothing ? n : prevind(path, next_slash)
+        prefix = SubString(path, 1, prefix_end)
+        st = stat(prefix)
+        st.ioerrno != 0 && break  # prefix doesn't exist; stop searching
+        uid = st.uid
+        if uid != cache_uid
+            cache_uid = uid
+            cache_pw = Libc.getpwuid(uid, false)
+        end
+        if cache_pw !== nothing
+            uname = cache_pw.username
+            if !isempty(uname)
+                pw_home = cache_pw.homedir
+                npw = ncodeunits(pw_home)
+                if startswith(path, pw_home)
+                    if ncodeunits(path) == npw
+                        return "~$uname"
+                    elseif codeunit(path, npw + 1) == UInt8('/')
+                        return "~$uname" * SubString(path, npw + 1)
+                    end
+                end
+            end
+        end
+        next_slash === nothing && break
+        pos = next_slash
+    end
+    return path
+end
+end
+
+# On Windows, expanduser is a no-op by default (legacy=true) since ~ traditionally
+# means "temporary file". Backtick tilde expansion passes legacy=false.
+function expanduser(path::AbstractString; legacy::Bool=true)
+    Sys.iswindows() && legacy && return path
     y = iterate(path)
     y === nothing && return path
     c, i = y::Tuple{eltype(path),Int}
     c != '~' && return path
-    y = iterate(path, i)
-    y === nothing && return homedir()
-    y[1]::eltype(path) == '/' && return homedir() * path[i:end]
-    throw(ArgumentError("~user tilde expansion not yet implemented"))
-end
-function contractuser(path::AbstractString)
-    home = homedir()
-    if path == home
-        return "~"
-    elseif startswith(path, home)
-        return joinpath("~", relpath(path, home))
-    else
-        return path
+    # Collect the username: everything after ~ up to the first separator or end of string
+    j = i
+    next = iterate(path, j)
+    while next !== nothing && !isseparator(next[1]::eltype(path))
+        j = next[2]
+        next = iterate(path, j)
     end
-end
+    username = SubString(path, i, prevind(path, j))
+    if isempty(username)
+        home = homedir()
+    else
+        home = homedir(username)
+        home === nothing && return path
+    end
+    return next === nothing ? home : joinpath(home, SubString(path, next[2]))
 end
 
 
 """
-    expanduser(path::AbstractString)::AbstractString
+    expanduser(path::AbstractString; legacy::Bool=true)::AbstractString
 
 On Unix systems, replace a tilde character at the start of a path with the current user's home directory.
+`~username` at the start of a path is replaced with that user's home directory; if the user does not
+exist the path is returned unchanged.
+
+On Windows, `expanduser` is a no-op by default for backwards compatibility (the `~` character
+traditionally has a different meaning). Pass `legacy=false` to expand a leading `~` to `homedir()`
+on Windows as well. `~username` is expanded by looking up the user's profile directory.
 
 See also: [`contractuser`](@ref).
 """
-expanduser(path::AbstractString)
+expanduser(path::AbstractString; legacy::Bool=true)
 
 """
     contractuser(path::AbstractString)::AbstractString
 
-On Unix systems, if the path starts with `homedir()`, replace it with a tilde character.
+On Unix systems, replace a home directory prefix in `path` with a tilde. If the path
+starts with the current user's home directory it is replaced with `~`. If it starts
+with another user's home directory it is replaced with `~username`. The path is
+returned unchanged if no home directory prefix is found.
 
 See also: [`expanduser`](@ref).
 """
