@@ -458,4 +458,13 @@ end
         end == home
     end
     @test isabspath(withenv(homedir, var => nothing))
+    # homedir(username) returns a directory for the current user
+    me = Sys.username()
+    me_home = homedir(me)
+    @test me_home !== nothing
+    @test isdir(me_home)
+    @test isabspath(me_home)
+    # non-existent user returns nothing
+    nouser = "nouser_" * randstring(12)
+    @test homedir(nouser) === nothing
 end

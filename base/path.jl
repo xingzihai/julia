@@ -172,6 +172,12 @@ Return the current user's home directory.
     (for example on how to specify the home directory via environment variables), see the
     [`uv_os_homedir` documentation](http://docs.libuv.org/en/v1.x/misc.html#c.uv_os_homedir).
 
+    homedir(username::AbstractString)::Union{String,Nothing}
+
+Return the home directory for the given `username`, or `nothing` if the user does not exist.
+On Unix, this performs a lookup via `getpwnam_r`. On Windows, the user's profile directory is
+located under the system profiles directory (typically `C:\\Users`).
+
 See also [`Sys.username`](@ref).
 """
 function homedir()
@@ -672,10 +678,56 @@ function realpath(path::AbstractString)
 end
 
 if Sys.iswindows()
+function homedir(username::AbstractString)
+    # Look up user profile directory via GetProfilesDirectory + username
+    buf = Base.StringVector(AVG_PATH - 1)
+    sz = Base.RefValue{UInt32}(length(buf) + 1)
+    while true
+        ret = ccall((:GetProfilesDirectoryA, "userenv"), stdcall, Cint,
+                    (Ptr{UInt8}, Ptr{UInt32}), buf, sz)
+        if ret != 0
+            resize!(buf, sz[] - 1)  # exclude null terminator
+            home = joinpath(String(buf), username)
+            return isdir(home) ? home : nothing
+        elseif Libc.GetLastError() == 122  # ERROR_INSUFFICIENT_BUFFER
+            resize!(buf, sz[] - 1)
+        else
+            return nothing
+        end
+    end
+end
 # on windows, ~ means "temporary file"
 expanduser(path::AbstractString) = path
 contractuser(path::AbstractString) = path
 else
+function homedir(username::AbstractString)
+    # Thread-safe user lookup via getpwnam_r.
+    # pwd_storage holds the struct passwd; 256 bytes is a generous upper bound
+    # for all supported platforms (Linux x86-64: ~56 bytes, macOS arm64: ~80 bytes).
+    pwd_storage = zeros(UInt8, 256)
+    # The string buffer holds the pointed-to strings (pw_name, pw_dir, etc.).
+    # Start at 1024 and double on ERANGE if any string is unusually long.
+    buflen = 1024
+    while buflen <= 65536
+        str_buf = Vector{UInt8}(undef, buflen)
+        result = Ref{Ptr{Cvoid}}(C_NULL)
+        ret = ccall(:getpwnam_r, Cint,
+                    (Cstring, Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Ptr{Ptr{Cvoid}}),
+                    username, pwd_storage, str_buf, Csize_t(buflen), result)
+        if ret == 34  # ERANGE: string buffer too small, retry with more space
+            buflen *= 2
+        elseif ret == 0 && result[] != C_NULL
+            # pw_uid sits at offset 2*sizeof(Ptr) in struct passwd on all supported
+            # platforms (after pw_name and pw_passwd, which are both pointer-sized)
+            uid = unsafe_load(Ptr{Cuint}(pointer(pwd_storage) + 2 * sizeof(Ptr{Cvoid})))
+            pd = Libc.getpwuid(uid, false)
+            return pd !== nothing ? pd.homedir : nothing
+        else
+            return nothing  # user not found or error
+        end
+    end
+    return nothing
+end
 function expanduser(path::AbstractString)
     y = iterate(path)
     y === nothing && return path
