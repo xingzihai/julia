@@ -2314,7 +2314,125 @@ static void jl_read_arraylist(ios_t *s, arraylist_t *list)
     ios_read(s, (char*)list->items, list_len * sizeof(void*));
 }
 
-void gc_sweep_sysimg(void)
+// Persistent set of image objects that reference non-image objects.
+// Processed as additional GC roots at the start of each full mark phase.
+// Initially populated by gc_scan_sysimg_remset at image load time,
+// then maintained incrementally by jl_gc_queue_root when image objects are mutated.
+htable_t image_remset;
+jl_mutex_t image_remset_lock;
+
+// Helper: check if a pointer field is a reference that the GC could collect.
+// At scan time (during image load, before any GC), the only objects with
+// GC_OLD_MARKED are image objects and permalloc'd objects (cached integers,
+// symbols, nothing, etc.) — all permanent and never collected.
+static inline int is_collectable_ref(jl_value_t *ref) JL_NOTSAFEPOINT
+{
+    return ref != NULL && jl_astaggedvalue(ref)->bits.gc != GC_OLD_MARKED;
+}
+
+// Check whether an image object has any pointer fields referencing collectable
+// (non-image, non-permalloc) objects. Follows the same type resolution as
+// gc_mark_outrefs. Returns 1 on first collectable ref found.
+static int image_object_has_collectable_refs(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    jl_taggedvalue_t *o = jl_astaggedvalue(v);
+    uintptr_t vtag = o->header & ~(uintptr_t)0xf;
+
+#define CHECK_REF(ref) do { \
+    if (is_collectable_ref((jl_value_t*)(ref))) \
+        return 1; \
+} while (0)
+
+    // Handle small-tag types with special layout
+    if (vtag == (jl_simplevector_tag << 4)) {
+        size_t l = jl_svec_len(v);
+        jl_value_t **data = jl_svec_data(v);
+        for (size_t i = 0; i < l; i++)
+            CHECK_REF(data[i]);
+        return 0;
+    }
+
+    if (vtag == (jl_module_tag << 4)) {
+        jl_module_t *m = (jl_module_t*)v;
+        CHECK_REF(jl_atomic_load_relaxed(&m->bindings));
+        CHECK_REF(jl_atomic_load_relaxed(&m->bindingkeyset));
+        CHECK_REF(m->parent);
+        CHECK_REF(m->usings_backedges);
+        CHECK_REF(m->scanned_methods);
+        size_t nusings = module_usings_length(m);
+        if (nusings > 0) {
+            struct _jl_module_using *objary = (struct _jl_module_using *)m->usings.items;
+            for (size_t i = 0; i < nusings; i++)
+                CHECK_REF(objary[i].mod);
+        }
+        // Fall through to generic path for remaining fields
+        vtag = (uintptr_t)jl_module_type;
+    }
+
+    if (vtag == (jl_task_tag << 4))
+        return 1; // conservatively assume tasks have non-image refs
+
+    // Resolve remaining small tags to their actual datatype
+    if (vtag < (jl_max_tags << 4))
+        vtag = (uintptr_t)ijl_small_typeof[vtag / sizeof(*ijl_small_typeof)];
+
+    jl_datatype_t *vt = (jl_datatype_t *)vtag;
+    if (vt == NULL || !jl_is_datatype(vt))
+        return 0;
+
+    // GenericMemory: check elements for non-image refs
+    if (vt->name == jl_genericmemory_typename) {
+        jl_genericmemory_t *m = (jl_genericmemory_t*)v;
+        if (m->length == 0)
+            return 0;
+        const jl_datatype_layout_t *layout = vt->layout;
+        if (layout->flags.arrayelem_isboxed) {
+            jl_value_t **data = (jl_value_t**)m->ptr;
+            for (size_t i = 0; i < m->length; i++)
+                CHECK_REF(data[i]);
+        }
+        else if (layout->first_ptr >= 0) {
+            unsigned elsize = layout->size / sizeof(jl_value_t*);
+            unsigned npointers = layout->npointers;
+            jl_value_t **data = (jl_value_t**)m->ptr;
+            for (size_t i = 0; i < m->length; i++) {
+                for (unsigned j = 0; j < npointers; j++) {
+                    uint32_t ptr_offset;
+                    if (layout->flags.fielddesc_type == 0)
+                        ptr_offset = ((const uint8_t*)jl_dt_layout_ptrs(layout))[j];
+                    else
+                        ptr_offset = ((const uint16_t*)jl_dt_layout_ptrs(layout))[j];
+                    CHECK_REF(data[i * elsize + ptr_offset]);
+                }
+            }
+        }
+        return 0;
+    }
+
+    // Generic path: use field descriptors from the datatype layout
+    const jl_datatype_layout_t *layout = vt->layout;
+    if (layout == NULL || layout->npointers == 0)
+        return 0;
+    if (layout->flags.fielddesc_type == 3)
+        return 1; // dynamic layout, conservatively assume cross-heap refs
+    uint32_t npointers = layout->npointers;
+    for (uint32_t i = 0; i < npointers; i++) {
+        uint32_t off;
+        if (layout->flags.fielddesc_type == 0)
+            off = ((const uint8_t*)jl_dt_layout_ptrs(layout))[i];
+        else if (layout->flags.fielddesc_type == 1)
+            off = ((const uint16_t*)jl_dt_layout_ptrs(layout))[i];
+        else
+            off = ((const uint32_t*)jl_dt_layout_ptrs(layout))[i];
+        CHECK_REF(((jl_value_t**)v)[off]);
+    }
+    return 0;
+#undef CHECK_REF
+}
+
+// Build the initial image_remset by scanning all image objects for cross-heap refs.
+// Called once after image loading.
+void gc_scan_sysimg_remset(void) JL_NOTSAFEPOINT
 {
     size_t nblobs = n_linkage_blobs();
     if (nblobs == 0)
@@ -2329,7 +2447,6 @@ void gc_sweep_sysimg(void)
         uintptr_t last_pos = 0;
         uint8_t *current = (uint8_t *)relocs;
         while (1) {
-            // Read the offset of the next object
             size_t pos_diff = 0;
             size_t cnt = 0;
             while (1) {
@@ -2340,12 +2457,13 @@ void gc_sweep_sysimg(void)
             }
             if (pos_diff == 0)
                 break;
-
             uintptr_t pos = last_pos + pos_diff;
             last_pos = pos;
             jl_taggedvalue_t *o = (jl_taggedvalue_t *)(base + pos);
-            o->bits.gc = GC_OLD;
-            assert(o->bits.in_image == 1);
+            jl_value_t *v = jl_valueof(o);
+            if (image_object_has_collectable_refs(v)) {
+                ptrhash_put(&image_remset, (void*)v, (void*)v);
+            }
         }
     }
 }
@@ -3969,7 +4087,7 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
     reloc_t *relocs_base = (reloc_t*)&relocs.buf[0];
 
     s.s = &sysimg;
-    jl_read_reloclist(&s, s.link_ids_gctags, GC_OLD | GC_IN_IMAGE); // gctags
+    jl_read_reloclist(&s, s.link_ids_gctags, GC_OLD_MARKED | GC_IN_IMAGE); // gctags
     size_t sizeof_tags = ios_pos(&relocs);
     (void)sizeof_tags;
     jl_read_reloclist(&s, s.link_ids_relocs, 0); // general relocs
@@ -4095,7 +4213,7 @@ static void jl_restore_system_image_from_stream_(ios_t *f, jl_image_t *image,
             arraylist_push(&cleanup_list, (void*)obj);
         }
         if (tag == 1)
-            *pfld = (uintptr_t)newobj | GC_OLD | GC_IN_IMAGE;
+            *pfld = (uintptr_t)newobj | GC_OLD_MARKED | GC_IN_IMAGE;
         else
             *pfld = (uintptr_t)newobj;
         assert(!(image_base < (char*)newobj && (char*)newobj <= image_base + sizeof_sysimg));
@@ -4494,6 +4612,7 @@ static void jl_restore_system_image_from_stream(ios_t *f, jl_image_t *image, voi
 {
     JL_TIMING(LOAD_IMAGE, LOAD_Sysimg);
     jl_restore_system_image_from_stream_(f, image, NULL, checksum | ((uint64_t)0xfdfcfbfa << 32), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    gc_scan_sysimg_remset();
 }
 
 JL_DLLEXPORT jl_value_t *jl_restore_incremental_from_buf(void* pkgimage_handle, jl_image_buf_t buf, jl_image_t *image, jl_array_t *depmods, int completeinfo, const char *pkgname, int needs_permalloc)
