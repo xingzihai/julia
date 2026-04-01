@@ -343,6 +343,78 @@ end
     end
 end
 
+# When a toplevel assignment precedes a permeable scope (for/while/try) within
+# the same toplevel thunk (e.g. inside a begin block), the inner assignment
+# should be marked as ambiguous_local, just like the case where the global
+# already existed before the expression was lowered.
+@testset "is_ambiguous_local for toplevel-assigned globals in begin blocks" begin
+    function resolve_and_get_bindings(mod::Module, ex)
+        est = JuliaLowering.expr_to_est(ex)
+        ctx1, ex1 = JuliaLowering.expand_forms_1(
+            mod, est, false, Base.get_world_counter())
+        ctx2, ex2 = JuliaLowering.expand_forms_2(ctx1, ex1)
+        ctx3, _ex3 = JuliaLowering.resolve_scopes(ctx2, ex2)
+        return ctx3.bindings.info
+    end
+
+    # Assignment in for loop within begin block after toplevel assignment
+    let bindings = resolve_and_get_bindings(Module(), quote
+            x = 1
+            for _ = 1:10
+                x = 2
+            end
+        end)
+        ambiguous = filter(b -> b.name == "x" && b.is_ambiguous_local, bindings)
+        @test length(ambiguous) == 1
+    end
+
+    # while loop
+    let bindings = resolve_and_get_bindings(Module(), quote
+            x = 1
+            while true
+                x = 2
+                break
+            end
+        end)
+        ambiguous = filter(b -> b.name == "x" && b.is_ambiguous_local, bindings)
+        @test length(ambiguous) == 1
+    end
+
+    # No ambiguity inside a function (hard scope)
+    let bindings = resolve_and_get_bindings(Module(), quote
+            x = 1
+            function f()
+                for _ = 1:10
+                    x = 2
+                end
+            end
+        end)
+        ambiguous = filter(b -> b.name == "x" && b.is_ambiguous_local, bindings)
+        @test isempty(ambiguous)
+    end
+
+    # No ambiguity when variable is not assigned at toplevel first
+    let bindings = resolve_and_get_bindings(Module(), quote
+            for _ = 1:10
+                y = 2
+            end
+        end)
+        ambiguous = filter(b -> b.name == "y" && b.is_ambiguous_local, bindings)
+        @test isempty(ambiguous)
+    end
+
+    # Explicit `global` should not produce ambiguous local
+    let bindings = resolve_and_get_bindings(Module(), quote
+            x = 1
+            for _ = 1:10
+                global x = 2
+            end
+        end)
+        ambiguous = filter(b -> b.name == "x" && b.is_ambiguous_local, bindings)
+        @test isempty(ambiguous)
+    end
+end
+
 # Note: Certain flisp (un)hygiene behaviour is yet to be implemented.
 # In flisp, with no escaping:
 # - Top-level functions are unhygienic and declared in the macro's module
